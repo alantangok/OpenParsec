@@ -10,7 +10,13 @@ final class ClipboardSync {
 	// The SDK warns that its message channel is not meant for bulk data.
 	private let maxTextBytes = 1 << 20
 	private let pollInterval: TimeInterval = 1
+	// Universal Clipboard echoes a host copy back to this device, bumping changeCount again.
+	private let echoWindow: TimeInterval = 3
 	private var timer: Timer?
+	// Every pasteboard read shows the system paste notice, so read only once the count settles.
+	private var pendingChangeCount: Int?
+	private var lastReceivedAt = Date.distantPast
+	private var lastSyncedText: String?
 
 	// Persisted so a copy made before launching the app still reaches the host, while an
 	// unchanged pasteboard does not overwrite the host clipboard on every connection.
@@ -36,18 +42,35 @@ final class ClipboardSync {
 		DispatchQueue.main.async {
 			UIPasteboard.general.string = text
 			self.lastChangeCount = UIPasteboard.general.changeCount
+			self.lastReceivedAt = Date()
+			self.lastSyncedText = text
 		}
 	}
 
 	private func sendIfChanged() {
 		let pasteboard = UIPasteboard.general
-		guard pasteboard.changeCount != lastChangeCount,
+		let changeCount = pasteboard.changeCount
+		guard changeCount != lastChangeCount,
 			UIApplication.shared.applicationState == .active,
 			CParsec.getStatus() == PARSEC_OK else { return }
 
+		// Changes right after a host copy are its echo; mark them seen without reading.
+		if Date().timeIntervalSince(lastReceivedAt) < echoWindow {
+			lastChangeCount = changeCount
+			pendingChangeCount = nil
+			return
+		}
+		// A single copy can bump the count several times; wait one poll for it to settle.
+		guard pendingChangeCount == changeCount else {
+			pendingChangeCount = changeCount
+			return
+		}
+		pendingChangeCount = nil
+
 		// Mark it seen before reading, so a declined paste prompt is not repeated every poll.
-		lastChangeCount = pasteboard.changeCount
-		guard pasteboard.hasStrings, let text = pasteboard.string else { return }
+		lastChangeCount = changeCount
+		guard pasteboard.hasStrings, let text = pasteboard.string, text != lastSyncedText else { return }
+		lastSyncedText = text
 
 		let data = Data(text.utf8)
 		guard data.count <= maxTextBytes else {
