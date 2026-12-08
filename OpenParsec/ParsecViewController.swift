@@ -101,13 +101,20 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	var lastLaidOutHeight: CGFloat = 0
 	var lastDisplayScale: CGFloat = 0
 	var displayScale: CGFloat { max(1, view.window?.screen.nativeScale ?? view.traitCollection.displayScale) }
+	private weak var pointerHoverGestureRecognizer: UIHoverGestureRecognizer?
+	private var lastTrackpadScrollTranslation: CGPoint = .zero
+	private var accumulatedTrackpadScrollX: Float = 0
+	private var accumulatedTrackpadScrollY: Float = 0
+	private var gcmouseScrollMotion = GCMouseScrollMotion()
+	private var gcmouseScrollTracking = false
+	private var gcmouseScrollMomentumActive = false
+	private let gcmouseScrollIdleDelay: TimeInterval = 0.05
+	private let gcmouseScrollStartSpeed: Float = 20
+	private let gcmouseScrollStopSpeed: Float = 2
 
 	override var prefersPointerLocked: Bool {
-		return true
+		return PointerInputGate.prefersPointerLocked
 	}
-
-	var onPointerNotCaptured: (() -> Void)?
-	private var pointerHintShown = false
 
 	override var prefersHomeIndicatorAutoHidden: Bool {
 		return true
@@ -197,10 +204,9 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 					&& abs(cursorContentPos.x - CGFloat(currentMouseX)) < 1
 					&& abs(cursorContentPos.y - CGFloat(currentMouseY)) < 1
 				cursorContentPos = CGPoint(x: CGFloat(currentMouseX), y: CGFloat(currentMouseY))
-				positionCursorOverlay()
 				if scrollView.zoomScale > 1.0 {
 					if !fingerSet {
-						centerViewportOnCursorPos()
+						repositionViewportForCursor()
 						positionCursorOverlay()
 					}
 				} else {
@@ -259,6 +265,15 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		}
 
 		touchController.viewDidLoad()
+		gamePadController.pointerInputStatusProvider = { [weak self] in
+			self?.pointerInputStatus()
+		}
+		gamePadController.gcmouseScrollHandler = { [weak self] axis, value in
+			self?.handleGCMouseScroll(axis: axis, rawValue: value)
+		}
+		if #available(iOS 13.4, *) {
+			gamePadController.pointerButtonTouchSupported = true
+		}
 		gamePadController.viewDidLoad()
 
 		// Touch overlay: a transparent sibling ON TOP of the scroll view (and above the gamepad /
@@ -282,6 +297,31 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
 		let pointerInteraction = UIPointerInteraction(delegate: self)
 		view.addInteraction(pointerInteraction)
+
+		if #available(iOS 13.4, *) {
+			let pointerButtonGestureRecognizer = PointerButtonGestureRecognizer()
+			pointerButtonGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+			pointerButtonGestureRecognizer.cancelsTouchesInView = false
+			pointerButtonGestureRecognizer.delegate = self
+			pointerButtonGestureRecognizer.shouldForwardPress = { [weak self] in
+				guard let self else { return false }
+				return ParsecBackgroundManager.shared.hasActiveConnection && self.pointerInputStatus().isActive
+			}
+			pointerButtonGestureRecognizer.buttonChangedHandler = { [weak self] button, pressed in
+				self?.handlePointerButton(button, pressed: pressed)
+			}
+			view.addGestureRecognizer(pointerButtonGestureRecognizer)
+
+			let hoverGestureRecognizer = UIHoverGestureRecognizer(target: self, action: #selector(handlePointerHover(_:)))
+			view.addGestureRecognizer(hoverGestureRecognizer)
+			pointerHoverGestureRecognizer = hoverGestureRecognizer
+
+			let scrollGestureRecognizer = UIPanGestureRecognizer(target: self, action: #selector(handleTrackpadScroll(_:)))
+			scrollGestureRecognizer.delegate = self
+			scrollGestureRecognizer.allowedScrollTypesMask = .all
+			scrollGestureRecognizer.maximumNumberOfTouches = 0
+			view.addGestureRecognizer(scrollGestureRecognizer)
+		}
 
 		view.isMultipleTouchEnabled = true
 		view.isUserInteractionEnabled = true
@@ -328,32 +368,62 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
 		NotificationCenter.default.addObserver(
 			self,
-			selector: #selector(keyboardWillShow),
-			name: UIResponder.keyboardWillShowNotification,
-			object: nil
-		)
-		NotificationCenter.default.addObserver(
-			self,
 			selector: #selector(inputWasReleased),
 			name: NSNotification.Name("ParsecInputReleased"),
 			object: nil
 		)
+	}
 
-		NotificationCenter.default.addObserver(
-			self,
-			selector: #selector(keyboardWillHide),
-			name: UIResponder.keyboardWillHideNotification,
-			object: nil
-		)
+	private func startObservingInputLifecycle() {
+		stopObservingInputLifecycle()
+		NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillShow), name: UIResponder.keyboardWillShowNotification, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillHide), name: UIResponder.keyboardWillHideNotification, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(windowDidBecomeKey), name: UIWindow.didBecomeKeyNotification, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(sceneDidActivate), name: UIScene.didActivateNotification, object: nil)
+	}
 
-		// Backgrounding / Control Center / system alerts can orphan touches; flush on resign.
-		NotificationCenter.default.addObserver(
-			self,
-			selector: #selector(appWillResignActive),
-			name: UIApplication.willResignActiveNotification,
-			object: nil
-		)
+	private func stopObservingInputLifecycle() {
+		NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillShowNotification, object: nil)
+		NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillHideNotification, object: nil)
+		NotificationCenter.default.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
+		NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+		NotificationCenter.default.removeObserver(self, name: UIWindow.didBecomeKeyNotification, object: nil)
+		NotificationCenter.default.removeObserver(self, name: UIScene.didActivateNotification, object: nil)
+	}
 
+	private func refreshPointerInput() {
+		guard isViewLoaded, view.window != nil else { return }
+		if #available(iOS 13.4, *) {
+			pointerHoverGestureRecognizer?.isEnabled = false
+			pointerHoverGestureRecognizer?.isEnabled = true
+		}
+		parent?.setChildViewControllerForPointerLock(self)
+		setNeedsUpdateOfPrefersPointerLocked()
+	}
+
+	func restorePointerInput() {
+		refreshPointerInput()
+		// Activation and PiP teardown can precede the final window state. Refresh again
+		// on the next main-loop turn without requesting a lock that disables hover input.
+		DispatchQueue.main.async { [weak self] in
+			self?.refreshPointerInput()
+		}
+	}
+
+	@objc private func appDidBecomeActive() {
+		restorePointerInput()
+	}
+
+	@objc private func windowDidBecomeKey(_ notification: Notification) {
+		guard let keyWindow = notification.object as? UIWindow, keyWindow === view.window else { return }
+		restorePointerInput()
+	}
+
+	@objc private func sceneDidActivate(_ notification: Notification) {
+		guard let scene = notification.object as? UIScene, scene === view.window?.windowScene else { return }
+		restorePointerInput()
 	}
 
 	override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
@@ -398,13 +468,16 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 			parent.setChildForHomeIndicatorAutoHidden(self)
 			parent.setChildViewControllerForPointerLock(self)
 		}
-		NotificationCenter.default.addObserver(self, selector: #selector(pointerLockMayChange), name: UIPointerLockState.didChangeNotification, object: nil)
-		NotificationCenter.default.addObserver(self, selector: #selector(pointerLockMayChange), name: .GCMouseDidConnect, object: nil)
-		pointerLockMayChange()
 		if keyboardVisible {
 			becomeFirstResponder()
 		}
 		// (Pinch-to-zoom is driven manually via touchOverlay; the scroll view's pinch stays off.)
+		restorePointerInput()
+	}
+
+	override func viewWillAppear(_ animated: Bool) {
+		super.viewWillAppear(animated)
+		startObservingInputLifecycle()
 		if SettingsHandler.clipboardSync {
 			ClipboardSync.shared.start()
 		}
@@ -419,11 +492,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 			parent.setChildForHomeIndicatorAutoHidden(nil)
 			parent.setChildViewControllerForPointerLock(nil)
 		}
-		NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillShowNotification, object: nil)
-		NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardWillHideNotification, object: nil)
-		NotificationCenter.default.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
-		NotificationCenter.default.removeObserver(self, name: UIPointerLockState.didChangeNotification, object: nil)
-		NotificationCenter.default.removeObserver(self, name: .GCMouseDidConnect, object: nil)
+		stopObservingInputLifecycle()
 	}
 	
 	
@@ -729,6 +798,115 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		// Pinch is handled by UIScrollView
 	}
 
+	private func sendAbsolutePointerPosition(_ pointerLocation: CGPoint) {
+		let visibleFrame = contentView.convert(contentView.bounds, to: view)
+		let status = pointerInputStatus()
+		guard let hostPosition = PointerPositionMapper.hostPosition(
+			pointerLocation: pointerLocation,
+			visibleFrame: visibleFrame,
+			contentSize: contentView.bounds.size,
+			windowIsFocused: status.windowIsFocused,
+			appIsActive: status.appIsActive,
+			sceneIsForegroundActive: status.sceneIsForegroundActive
+		) else { return }
+
+		CParsec.sendMousePosition(Int32(hostPosition.x), Int32(hostPosition.y))
+	}
+
+	func pointerInputStatus() -> PointerInputStatus {
+		PointerInputGate.status(
+			windowIsFocused: view.window?.isKeyWindow == true,
+			appIsActive: UIApplication.shared.applicationState == .active,
+			sceneIsForegroundActive: view.window?.windowScene?.activationState == .foregroundActive
+		)
+	}
+
+	@available(iOS 13.4, *)
+	@objc func handlePointerHover(_ gestureRecognizer: UIHoverGestureRecognizer) {
+		switch gestureRecognizer.state {
+		case .began, .changed:
+			sendAbsolutePointerPosition(gestureRecognizer.location(in: view))
+		default:
+			break
+		}
+	}
+
+	@available(iOS 13.4, *)
+	private func handlePointerButton(_ button: UIEvent.ButtonMask, pressed: Bool) {
+		let parsecButton: ParsecMouseButton
+		switch button {
+		case .primary:
+			parsecButton = MOUSE_L
+		case .secondary:
+			parsecButton = MOUSE_R
+		case .button(3):
+			parsecButton = MOUSE_MIDDLE
+		default:
+			return
+		}
+		CParsec.sendMouseClickMessage(parsecButton, pressed)
+	}
+
+	@available(iOS 13.4, *)
+	@objc func handleTrackpadScroll(_ gestureRecognizer: UIPanGestureRecognizer) {
+		let translation = gestureRecognizer.translation(in: gestureRecognizer.view)
+		switch gestureRecognizer.state {
+		case .began:
+			lastTrackpadScrollTranslation = translation
+			accumulatedTrackpadScrollX = 0
+			accumulatedTrackpadScrollY = 0
+		case .changed:
+			let deltaX = Float(translation.x - lastTrackpadScrollTranslation.x)
+			let deltaY = Float(translation.y - lastTrackpadScrollTranslation.y)
+			lastTrackpadScrollTranslation = translation
+
+			guard ScrollInputGate.shouldSendTrackpadScroll() else {
+				accumulatedTrackpadScrollX = 0
+				accumulatedTrackpadScrollY = 0
+				return
+			}
+
+			let scale = ScrollWheelMapper.wheelScale(
+				sensitivity: mouseSensitivity,
+				naturalScrolling: SettingsHandler.reverseScrollDirection
+			)
+			accumulatedTrackpadScrollX += deltaX * scale
+			accumulatedTrackpadScrollY += deltaY * scale
+
+			let wheelX = Int32(accumulatedTrackpadScrollX)
+			let wheelY = Int32(accumulatedTrackpadScrollY)
+			if wheelX != 0 || wheelY != 0 {
+				CParsec.sendWheelMsg(x: wheelX, y: wheelY)
+				accumulatedTrackpadScrollX -= Float(wheelX)
+				accumulatedTrackpadScrollY -= Float(wheelY)
+			}
+		case .ended, .cancelled, .failed:
+			lastTrackpadScrollTranslation = .zero
+			accumulatedTrackpadScrollX = 0
+			accumulatedTrackpadScrollY = 0
+		default:
+			break
+		}
+	}
+
+	private func handleGCMouseScroll(axis: GCMouseScrollAxis, rawValue: Float) {
+		let now = CACurrentMediaTime()
+		gcmouseScrollTracking = true
+		gcmouseScrollMomentumActive = false
+		scrollMomentumActive = false
+
+		let wheel = gcmouseScrollMotion.consume(
+			axis: axis,
+			rawValue: rawValue,
+			naturalScrolling: SettingsHandler.reverseScrollDirection,
+			at: now
+		)
+		if wheel.x != 0 || wheel.y != 0 {
+			CParsec.sendWheelMsg(x: wheel.x, y: wheel.y)
+		}
+		ensureMomentumLink()
+	}
+
 	// MARK: - Manual touch handling (ParsecTouchInputDelegate)
 	// touchOverlay delivers raw touches here. One finger drives the mouse cursor; two fingers are
 	// classified once per gesture into either pinch-zoom or host scroll-wheel (never both), so the
@@ -944,7 +1122,7 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 				ensureMomentumLink()
 			}
 		} else {
-			centerViewportOnCursorPos()
+			repositionViewportForCursor()
 			positionCursorOverlay()
 			keepCursorAboveKeyboard()
 		}
@@ -1022,6 +1200,9 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		cursorMomentumActive = false
 		scrollMomentumActive = false
 		edgeScrollActive = false
+		gcmouseScrollTracking = false
+		gcmouseScrollMomentumActive = false
+		gcmouseScrollMotion.reset()
 		cursorVelocity = .zero
 		scrollVelocity = 0
 		momentumLink?.invalidate()
@@ -1048,7 +1229,7 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 			if !CParsec.mouseInfo.mousePositionRelative {
 				CParsec.sendMousePosition(Int32(cursorContentPos.x), Int32(cursorContentPos.y))
 			}
-			centerViewportOnCursorPos()
+			repositionViewportForCursor()
 			positionCursorOverlay()
 			let stalled = abs(cursorContentPos.x - before.x) < 0.05 && abs(cursorContentPos.y - before.y) < 0.05
 			if hypot(cursorVelocity.x, cursorVelocity.y) < cursorStopSpeed || stalled {
@@ -1083,6 +1264,37 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 			}
 		}
 
+		if gcmouseScrollTracking {
+			if let lastEventTime = gcmouseScrollMotion.lastEventTime,
+			   CACurrentMediaTime() - lastEventTime < gcmouseScrollIdleDelay {
+				stillActive = true
+			} else {
+				gcmouseScrollTracking = false
+				gcmouseScrollMomentumActive = gcmouseScrollMotion.shouldStartMomentum(
+					minimumSpeed: gcmouseScrollStartSpeed
+				)
+				if !gcmouseScrollMomentumActive {
+					gcmouseScrollMotion.reset()
+				}
+			}
+		}
+
+		if gcmouseScrollMomentumActive {
+			let wheel = gcmouseScrollMotion.momentumWheel(
+				deltaTime: Float(dt),
+				decayPerSecond: scrollDecayPerSec
+			)
+			if wheel.x != 0 || wheel.y != 0 {
+				CParsec.sendWheelMsg(x: wheel.x, y: wheel.y)
+			}
+			if gcmouseScrollMotion.shouldStopMomentum(maximumSpeed: gcmouseScrollStopSpeed) {
+				gcmouseScrollMomentumActive = false
+				gcmouseScrollMotion.reset()
+			} else {
+				stillActive = true
+			}
+		}
+
 		if !stillActive { stopMomentum() }
 	}
 
@@ -1102,35 +1314,70 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 			scrollView.contentInset.top = 0
 			updatePanHandle()
 		}
-		var newOff = CGPoint(x: contentX * newZoom - anchor.x, y: contentY * newZoom - anchor.y)
-		let maxX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
-		let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-		newOff.x = min(max(0, newOff.x), maxX)
-		newOff.y = min(max(0, newOff.y), maxY)
+		let proposedOffset = CGPoint(x: contentX * newZoom - anchor.x, y: contentY * newZoom - anchor.y)
+		let newOff = clampViewportOffset(proposedOffset, zoom: newZoom)
 		scrollView.setContentOffset(newOff, animated: false)
-		// Park the cursor at the viewport centre after zooming so a later drag doesn't snap the view.
-		let bottomInset = keyboardVisible ? keyboardHeight : 0.0
-		let centerX = (scrollView.bounds.width / 2 + scrollView.contentOffset.x) / newZoom
-		let centerY = ((scrollView.bounds.height - bottomInset) / 2 + scrollView.contentOffset.y) / newZoom
-		cursorContentPos = clampToContent(CGPoint(x: centerX, y: centerY))
-		if !CParsec.mouseInfo.mousePositionRelative {
-			CParsec.sendMousePosition(Int32(cursorContentPos.x), Int32(cursorContentPos.y))
-		}
+		// Preserve the actual host cursor position. Pinching moves only the viewport.
 		positionCursorOverlay()
 	}
 
-	@objc private func pointerLockMayChange() {
-		DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.checkPointerLock() }
+	private func hostContentRect() -> CGRect {
+		let viewport = scrollView.bounds.size
+		let hostWidth = CGFloat(CParsec.hostWidth)
+		let hostHeight = CGFloat(CParsec.hostHeight)
+		guard viewport.width > 0, viewport.height > 0, hostWidth > 0, hostHeight > 0 else {
+			return CGRect(origin: .zero, size: viewport)
+		}
+		let fitScale = min(viewport.width / hostWidth, viewport.height / hostHeight)
+		let contentSize = CGSize(width: hostWidth * fitScale, height: hostHeight * fitScale)
+		return CGRect(
+			x: (viewport.width - contentSize.width) / 2,
+			y: (viewport.height - contentSize.height) / 2,
+			width: contentSize.width,
+			height: contentSize.height
+		)
 	}
 
-	private func checkPointerLock() {
-		guard !pointerHintShown, UIDevice.current.userInterfaceIdiom == .pad, GCMouse.current != nil,
-			  let scene = view.window?.windowScene, scene.activationState == .foregroundActive,
-			  view.window?.rootViewController?.presentedViewController == nil,
-			  scene.pointerLockState?.isLocked != true else { return }
-		pointerHintShown = true
-		appNote("[input] mouse connected, pointer not locked")
-		onPointerNotCaptured?()
+	private func clampViewportOffset(_ proposed: CGPoint, zoom: CGFloat) -> CGPoint {
+		guard ZoomViewportPolicy.shouldConstrain(
+			zoomEnabled: zoomEnabled,
+			zoomScale: zoom,
+			minimumZoomScale: scrollView.minimumZoomScale
+		) else { return proposed }
+
+		let viewport = scrollView.bounds.size
+		let hostRect = hostContentRect()
+		func clampAxis(
+			_ value: CGFloat,
+			contentMin: CGFloat,
+			contentMax: CGFloat,
+			viewportLength: CGFloat
+		) -> CGFloat {
+			let lower = contentMin * zoom
+			let upper = contentMax * zoom - viewportLength
+			if upper >= lower {
+				// Once the scaled host fills this axis, cap panning at both host edges so
+				// cursor-following can never expose letterbox space.
+				return min(max(value, lower), upper)
+			}
+			// Before this axis fills the viewport, keep its unavoidable letterbox space
+			// centred. Do not switch alignment based on cursor position; that causes jumps.
+			return (lower + upper) / 2
+		}
+		return CGPoint(
+			x: clampAxis(
+				proposed.x,
+				contentMin: hostRect.minX,
+				contentMax: hostRect.maxX,
+				viewportLength: viewport.width
+			),
+			y: clampAxis(
+				proposed.y,
+				contentMin: hostRect.minY,
+				contentMax: hostRect.maxY,
+				viewportLength: viewport.height
+			)
+		)
 	}
 
 	private func clampToContent(_ p: CGPoint) -> CGPoint {
@@ -1223,7 +1470,7 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 	}
 
 	func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
-		centerViewportOnCursorPos()
+		repositionViewportForCursor()
 	}
 
 	func keepCursorAboveKeyboard() {
@@ -1244,23 +1491,35 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		positionCursorOverlay()
 	}
 
-	// Slides the viewport so the host cursor stays centered on screen while zoomed in,
-	// clamped so the cursor can still reach the true edges of the host screen.
-	func centerViewportOnCursorPos() {
-		guard scrollView.zoomScale > 1.0 else { return }
+	// Move the viewport only when the cursor approaches an edge, without pinning it to centre.
+	// Once the scaled host fills the viewport, the offset cap prevents all four host edges from
+	// crossing into view and exposing letterbox space.
+	func repositionViewportForCursor() {
+		guard ZoomViewportPolicy.shouldRepositionForCursor(
+			zoomEnabled: zoomEnabled,
+			zoomScale: scrollView.zoomScale,
+			minimumZoomScale: scrollView.minimumZoomScale,
+			directMouseMode: SettingsHandler.cursorMode == .direct
+		) else { return }
 		let zoom = scrollView.zoomScale
-		let bottomInset = keyboardVisible ? keyboardHeight : 0.0
-		let visibleWidth = view.bounds.width
-		let visibleHeight = view.bounds.height - bottomInset
+		let visibleWidth = scrollView.bounds.width
+		let visibleHeight = scrollView.bounds.height
 		let cursorX = cursorContentPos.x * zoom
 		let cursorY = cursorContentPos.y * zoom
-		var targetX = cursorX - visibleWidth / 2
-		var targetY = cursorY - visibleHeight / 2
-		let maxX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
-		let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height + bottomInset)
-		targetX = min(max(0, targetX), maxX)
-		targetY = min(max(0, targetY), maxY)
-		scrollView.setContentOffset(CGPoint(x: targetX, y: targetY), animated: false)
+		let marginX = min(96, visibleWidth * 0.18)
+		let marginY = min(96, visibleHeight * 0.18)
+		var proposed = scrollView.contentOffset
+		if cursorX < proposed.x + marginX {
+			proposed.x = cursorX - marginX
+		} else if cursorX > proposed.x + visibleWidth - marginX {
+			proposed.x = cursorX - visibleWidth + marginX
+		}
+		if cursorY < proposed.y + marginY {
+			proposed.y = cursorY - marginY
+		} else if cursorY > proposed.y + visibleHeight - marginY {
+			proposed.y = cursorY - visibleHeight + marginY
+		}
+		scrollView.setContentOffset(clampViewportOffset(proposed, zoom: zoom), animated: false)
 	}
 
 	private func edgeScrollVelocity(at p: CGPoint) -> CGPoint {
@@ -1315,6 +1574,7 @@ extension ParsecViewController: UIPointerInteractionDelegate {
 
 	func pointerInteraction(_ inter: UIPointerInteraction, regionFor request: UIPointerRegionRequest, defaultRegion: UIPointerRegion) -> UIPointerRegion? {
 		let loc = request.location
+		sendAbsolutePointerPosition(loc)
 		if let iv = view!.hitTest(loc, with: nil) {
 			let rect = view!.convert(iv.bounds, from: iv)
 			let region = UIPointerRegion(rect: rect, identifier: iv.tag)
@@ -1626,15 +1886,66 @@ protocol ParsecTouchInputDelegate: AnyObject {
 	func parsecTouchesCancelled()
 }
 
+@available(iOS 13.4, *)
+final class PointerButtonGestureRecognizer: UIGestureRecognizer {
+	// Preserve raw button down/up edges so rapid clicks and click-drag reach the host unchanged.
+	var shouldForwardPress: () -> Bool = { true }
+	var buttonChangedHandler: ((UIEvent.ButtonMask, Bool) -> Void)?
+
+	private let supportedButtons: [UIEvent.ButtonMask] = [.primary, .secondary, .button(3)]
+	private var activeButtons: UIEvent.ButtonMask = []
+
+	override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+		guard shouldForwardPress() else {
+			state = .failed
+			return
+		}
+
+		for button in supportedButtons where event.buttonMask.contains(button) {
+			activeButtons.insert(button)
+			buttonChangedHandler?(button, true)
+		}
+		state = activeButtons.isEmpty ? .failed : .began
+	}
+
+	override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+		if state == .began || state == .changed {
+			state = .changed
+		}
+	}
+
+	override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+		releaseActiveButtons()
+		state = .ended
+	}
+
+	override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+		releaseActiveButtons()
+		state = .cancelled
+	}
+
+	override func reset() {
+		releaseActiveButtons()
+		super.reset()
+	}
+
+	private func releaseActiveButtons() {
+		for button in supportedButtons where activeButtons.contains(button) {
+			buttonChangedHandler?(button, false)
+		}
+		activeButtons = []
+	}
+}
+
 // A transparent overlay that owns every raw touch and forwards it to the controller. Sitting on
 // top of (not inside) the scroll view, it gives deterministic, unfiltered touch delivery with no
 // UIScrollView gesture races - the controller decides 1-finger cursor vs 2-finger pinch / scroll.
 class TouchOverlayView: UIView {
 	weak var inputDelegate: ParsecTouchInputDelegate?
 
-	// Forward the live touch set (excluding ended/cancelled) on every event. External mouse /
-	// trackpad input arrives as indirect-pointer touches but is handled entirely by GCMouse, so it's
-	// dropped here — otherwise it warps the direct-mode cursor and fights touchpad-mode drags.
+	// Forward the live touch set (excluding ended/cancelled) on every event. External pointers
+	// arrive through the dedicated hover/GCMouse paths, so their duplicate indirect-pointer
+	// touches are dropped here so they do not fight the remote cursor position.
 	private func forward(_ event: UIEvent?, moved: Bool) {
 		let active = (event?.allTouches ?? []).filter { touch in
 			guard touch.phase != .ended && touch.phase != .cancelled else { return false }

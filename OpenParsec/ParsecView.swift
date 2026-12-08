@@ -710,6 +710,7 @@ struct ParsecView: View {
 						ParsecBackgroundManager.shared.holdSessionInBackground()
 					}
 				} else {
+					parsecViewController.restorePointerInput()
 					if ParsecBackgroundManager.shared.isReconnecting {
 						return
 					}
@@ -782,12 +783,6 @@ struct ParsecView: View {
 			}
 		}
 
-		parsecViewController.onPointerNotCaptured = {
-			withAnimation { hint.wrappedValue = "The mouse is not captured\nUse the app full screen, with no app in Slide Over" }
-			DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-				withAnimation { hint.wrappedValue = nil }
-			}
-		}
 
 		parsecViewController.setKeyboardVisible(showKeyboard)
 	}
