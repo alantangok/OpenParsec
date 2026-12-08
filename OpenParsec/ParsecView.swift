@@ -148,7 +148,7 @@ struct ParsecStatusBar: View {
 			let lost = Date().timeIntervalSince(networkFailureSince!)
 			let justResumed = Date().timeIntervalSince(ParsecBackgroundManager.shared.resumedAt ?? .distantPast) < 10
 			connectionLost = true
-			if lost >= 3 || justResumed {
+			if lost >= 1 || justResumed {
 				networkFailureSince = nil
 				connectionLost = false
 				ParsecBackgroundManager.shared.resumedAt = nil
@@ -187,7 +187,7 @@ struct ParsecStatusBar: View {
 			let setupFailure = isReconnecting ? CParsec.setupError.flatMap { $0.at > ParsecBackgroundManager.shared.reconnectStartTime ? $0.line : nil } : nil
 
 			if status == PARSEC_CONNECTING && isReconnecting && setupFailure == nil {
-				if Date().timeIntervalSince(ParsecBackgroundManager.shared.reconnectStartTime) < 15 {
+				if Date().timeIntervalSince(ParsecBackgroundManager.shared.reconnectStartTime) < 8 {
 					return
 				}
 			}
@@ -213,7 +213,7 @@ struct ParsecStatusBar: View {
 			if SettingsHandler.autoReconnect, !status.isPermanentFailure || (status == CONNECT_WRN_APPROVAL && setupFailure != nil), let peerId = ParsecBackgroundManager.shared.lastPeerId {
 				let mgr = ParsecBackgroundManager.shared
 				if mgr.reconnectAttempts < 3 {
-					let gap: TimeInterval = mgr.reconnectAttempts == 0 ? 0 : mgr.reconnectAttempts == 1 ? 2 : 5
+					let gap: TimeInterval = mgr.reconnectAttempts == 0 ? 0 : 1
 					if Date().timeIntervalSince(mgr.reconnectStartTime) < gap {
 						return
 					}
