@@ -65,7 +65,8 @@ struct ParsecStatusBar: View {
 			frameHeld = true
 			// PiP captures from the GL draw, keep it running there
 			if !pipActive { ParsecBackgroundManager.shared.glkViewController?.isPaused = true }
-		} else if frameHeld {
+		} else if frameHeld || ParsecBackgroundManager.shared.glkViewController?.isPaused == true {
+			// a PiP restore freezes the view outside this loop, so release any pause here
 			frameHeld = false
 			ParsecBackgroundManager.shared.glkViewController?.isPaused = false
 		}
@@ -216,8 +217,9 @@ struct ParsecStatusBar: View {
 			return
 		}
 
-		holdFrame(connectionLost, pipActive: pipActive)
 		if !connectionLost { restoreGuard.recordHealthy(at: ProcessInfo.processInfo.systemUptime) }
+		// keep the last frame frozen under the cover until the restored stream proves healthy
+		holdFrame(connectionLost || restoreGuard.isActive, pipActive: pipActive)
 
 		if isReconnecting {
 			if liveSince == nil {
@@ -356,8 +358,11 @@ struct ParsecView: View {
 				.padding(.vertical, 20)
 				.background(RoundedRectangle(cornerRadius: 14).fill(Color.black.opacity(0.75)))
 				.frame(maxWidth: .infinity, maxHeight: .infinity)
-				// the frozen last frame shows through; a PiP restore keeps drawing live, so cover it fully
-				.background(Color.black.opacity(restoreGuard.isActive && !isReconnecting ? 1 : 0.6))
+				// the frozen last frame shows through a translucent blur
+				.background(ZStack {
+					BlurView(style: .systemUltraThinMaterialDark)
+					Color.black.opacity(0.3)
+				})
 				.transition(.asymmetric(insertion: .identity, removal: .opacity))
 				.zIndex(10)
 			}
@@ -621,6 +626,8 @@ struct ParsecView: View {
 			PictureInPictureManager.shared.onRestoreUserInterface = { [self] in
 				// a stale stream still reports OK for seconds, keep it covered until it proves healthy
 				restoreGuard.begin(at: ProcessInfo.processInfo.systemUptime)
+				// freeze the last PiP frame now, the stale stream flickers before the first poll
+				ParsecBackgroundManager.shared.glkViewController?.isPaused = true
 			}
 			PictureInPictureManager.shared.onPiPStartFailed = {
 				if UIApplication.shared.applicationState != .active {
@@ -790,6 +797,18 @@ struct ParsecView: View {
 		CParsec.sendUserData(type: .getAdapterInfo, message: data)
 	}
 
+}
+
+struct BlurView: UIViewRepresentable {
+	let style: UIBlurEffect.Style
+
+	func makeUIView(context: Context) -> UIVisualEffectView {
+		UIVisualEffectView(effect: UIBlurEffect(style: style))
+	}
+
+	func updateUIView(_ view: UIVisualEffectView, context: Context) {
+		view.effect = UIBlurEffect(style: style)
+	}
 }
 
 // from https://github.com/utmapp/UTM/blob/117e3a962f2f46f7d847632d65fa7a85a2bb0cfa/Platform/iOS/VMWindowView.swift#L314
