@@ -575,8 +575,7 @@ struct MainView: View {
 	func connectTo(_ who: IdentifiableHostInfo) {
 		pollTimer?.invalidate()
 		pollTimer = nil
-		ParsecBackgroundManager.shared.recoveryBudget.reset()
-		ParsecBackgroundManager.shared.networkRecovery.reset()
+		ParsecBackgroundManager.shared.reconnectAttempts = 0
 		CParsec.initialize()
 		connectingToName = who.hostname
 		ParsecBackgroundManager.shared.lastHostname = who.hostname

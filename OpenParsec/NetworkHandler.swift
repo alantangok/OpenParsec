@@ -1,5 +1,40 @@
+import Foundation
+import Network
+
 class NetworkHandler {
 	public static var clinfo: ClientInfo?
+}
+
+// tracks reachability so the stream can wait for the network instead of burning reconnect attempts
+class NetworkWatcher {
+	static let shared = NetworkWatcher()
+
+	private let monitor = NWPathMonitor()
+	private let queue = DispatchQueue(label: "netwatch")
+	private var running = false
+	private var interface: NWInterface.InterfaceType?
+	private(set) var noNetwork = false
+	private(set) var interfaceChanges = 0
+
+	func start() {
+		if running { return }
+		running = true
+		monitor.pathUpdateHandler = { [weak self] path in
+			let status = path.status
+			let type = [NWInterface.InterfaceType.wifi, .cellular, .wiredEthernet].first { path.usesInterfaceType($0) }
+			DispatchQueue.main.async {
+				guard let self = self else { return }
+				self.noNetwork = status == .unsatisfied
+				if status == .satisfied, let type = type {
+					if let old = self.interface, old != type {
+						self.interfaceChanges += 1
+					}
+					self.interface = type
+				}
+			}
+		}
+		monitor.start(queue: queue)
+	}
 }
 
 struct ErrorInfo: Decodable {

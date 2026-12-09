@@ -194,9 +194,15 @@ class ParsecSDKBridge: ParsecService {
 	}
 
 	// timeout in ms, 16 == 60 FPS, 8 == 120 FPS, etc.
+	// set by the SDK pre-render callback only when a new host frame is drawn, not on a repeat of the last one
+	static var drewNewFrame = false
+
 	func renderGLFrame(timeout: UInt32 = 16) {
 
-		ParsecClientGLRenderFrame(_parsec, UInt8(DEFAULT_STREAM), nil, nil, timeout)
+		ParsecClientGLRenderFrame(_parsec, UInt8(DEFAULT_STREAM), { _ in
+			ParsecSDKBridge.drewNewFrame = true
+			return true
+		}, nil, timeout)
 	}
 
 	func glDestroy() {

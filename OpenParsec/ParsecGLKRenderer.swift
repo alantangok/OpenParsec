@@ -46,6 +46,13 @@ class ParsecGLKRenderer: NSObject, GLKViewDelegate, GLKViewControllerDelegate {
 		let timeout = UInt32(max(1000 / fps, 8)) // minimum 8ms for 120Hz
 
 		CParsec.renderGLFrame(timeout: timeout)
+		if ParsecSDKBridge.drewNewFrame {
+			ParsecSDKBridge.drewNewFrame = false
+			if let next = ParsecBackgroundManager.shared.onNextFrame {
+				ParsecBackgroundManager.shared.onNextFrame = nil
+				next()
+			}
+		}
 
 		drawnFrames += 1
 		let now = CACurrentMediaTime()

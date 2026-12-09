@@ -24,7 +24,7 @@ class PictureInPictureManager: NSObject {
 	private var glContext: EAGLContext?
 
 	private var cachedFormatDescription: CMVideoFormatDescription?
-	private var displayLayerRecovery = StreamRecoveryBudget()
+	private var displayLayerFlushes = 0
 	private var displayLayerGaveUp = false
 
 	private(set) var isPiPActive = false
@@ -51,7 +51,7 @@ class PictureInPictureManager: NSObject {
 	func setup(sourceView: UIView, glContext: EAGLContext, glkViewController: GLKViewController? = nil) {
 		guard !isSetup else { return }
 		guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-		displayLayerRecovery.reset()
+		displayLayerFlushes = 0
 		displayLayerGaveUp = false
 
 		self.glContext = glContext
@@ -267,16 +267,15 @@ class PictureInPictureManager: NSObject {
 		guard !displayLayerGaveUp else { return }
 
 		if displayLayer.status == .failed {
-			displayLayerRecovery.recordFailure()
-			guard displayLayer.requiresFlushToResumeDecoding && !displayLayerRecovery.isExhausted else {
+			guard displayLayerFlushes < 3 else {
 				handleTerminalDisplayLayerFailure(displayLayer)
 				return
 			}
-			guard displayLayerRecovery.beginAttempt(at: ProcessInfo.processInfo.systemUptime) else { return }
+			displayLayerFlushes += 1
 			displayLayer.flush()
 			cachedFormatDescription = nil
 		} else if displayLayer.status == .rendering {
-			displayLayerRecovery.recordHealthy(at: ProcessInfo.processInfo.systemUptime)
+			displayLayerFlushes = 0
 		}
 		guard displayLayer.isReadyForMoreMediaData else { return }
 
@@ -333,7 +332,7 @@ class PictureInPictureManager: NSObject {
 
 	func startPiP() {
 		guard isSetup, let controller = pipController, !isPiPActive, !isStarting else { return }
-		displayLayerRecovery.reset()
+		displayLayerFlushes = 0
 		displayLayerGaveUp = false
 
 		isStarting = true

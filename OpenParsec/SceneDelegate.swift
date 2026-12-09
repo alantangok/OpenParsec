@@ -26,8 +26,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
 	func sceneDidBecomeActive(_ scene: UIScene) {
 		if ParsecBackgroundManager.shared.hasActiveConnection {
-			ParsecBackgroundManager.shared.networkRecovery.didResume(at: ProcessInfo.processInfo.systemUptime)
-			ParsecBackgroundManager.shared.recoveryBudget.recordFailure()
+			ParsecBackgroundManager.shared.resumedAt = Date()
 		}
 		if #available(iOS 15.0, *) {
 			PictureInPictureManager.shared.stopPiP()
@@ -55,6 +54,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	}
 
 	func sceneWillEnterForeground(_ scene: UIScene) {
+		ParsecBackgroundManager.shared.sceneWillEnterForeground()
 		// returning through the app icon skips the PiP restore callback
 		if #available(iOS 15.0, *), PictureInPictureManager.shared.isPiPActive {
 			PictureInPictureManager.shared.onRestoreUserInterface?()
@@ -81,6 +81,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 			CParsec.sendReleaseMessage()
 			CParsec.pause()
 			ParsecBackgroundManager.shared.isPaused = true
+			ParsecBackgroundManager.shared.holdSessionInBackground()
 		}
 
 		ParsecBackgroundManager.shared.sceneDidEnterBackground()

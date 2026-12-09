@@ -14,9 +14,17 @@ class ParsecBackgroundManager {
 	}
 	private var didDisconnectDueToBackground = false
 	private(set) var isReconnecting = false
-	var recoveryBudget = StreamRecoveryBudget()
-	var networkRecovery = StreamNetworkRecovery()
+	var reconnectAttempts = 0
+	var reconnectStartTime = Date()
+	var resumedAt: Date?
 	var isPaused = false
+	private var holdTask: UIBackgroundTaskIdentifier = .invalid
+	private var backgroundAt: Date?
+	private var endedInBackground = false
+	var onResumeEndedSession: (() -> Void)?
+	var onEndedInBackground: (() -> Void)?
+	// fired once on the main thread when the renderer draws a new host frame
+	var onNextFrame: (() -> Void)?
 	weak var glkViewController: GLKViewController?
 
 	var onShouldReconnect: ((String) -> Void)?
@@ -78,6 +86,46 @@ class ParsecBackgroundManager {
 		}
 	}
 
+	// keep the paused stream alive while iOS grants background time, end it only when time runs out
+	func holdSessionInBackground() {
+		guard holdTask == .invalid else { return }
+		backgroundAt = Date()
+		holdTask = UIApplication.shared.beginBackgroundTask(withName: "stream") { [weak self] in
+			self?.endSessionInBackground()
+		}
+		guard holdTask != .invalid else {
+			endSessionInBackground()
+			return
+		}
+	}
+
+	private func endSessionInBackground() {
+		if hasActiveConnection && !endedInBackground {
+			CParsec.disconnect()
+			isPaused = true
+			endedInBackground = true
+			onEndedInBackground?()
+		}
+		endHoldTask()
+	}
+
+	private func endHoldTask() {
+		guard holdTask != .invalid else { return }
+		UIApplication.shared.endBackgroundTask(holdTask)
+		holdTask = .invalid
+	}
+
+	func sceneWillEnterForeground() {
+		guard backgroundAt != nil else { return }
+		backgroundAt = nil
+		endHoldTask()
+		if endedInBackground {
+			endedInBackground = false
+			isPaused = false
+			onResumeEndedSession?()
+		}
+	}
+
 	func markForReconnect() {
 		guard lastPeerId != nil else { return }
 		didDisconnectDueToBackground = true
@@ -86,9 +134,9 @@ class ParsecBackgroundManager {
 	func disableAutoReconnect() {
 		didDisconnectDueToBackground = false
 		isReconnecting = false
+		endedInBackground = false
+		reconnectAttempts = 0
 		lastPeerId = nil
 		lastHostname = nil
-		recoveryBudget.reset()
-		networkRecovery.reset()
 	}
 }
